@@ -227,7 +227,7 @@ const COLORS = ["#e0584b","#e8963a","#2f9a63","#2b8ac6","#6a5acd","#c4508f","#5b
 // 閉じていても届く通知の中継先（Cloudflare Workerの URL）。空のままなら、開いている間だけの通知になります。
 // 例）const PUSH_URL = "https://ouchi-push.yourname.workers.dev";
 const PUSH_URL = "https://ouchi-push.westrivergenta.workers.dev";
-const APP_VERSION = "1.5（既読アイコン・通知を早く・最新から表示）";
+const APP_VERSION = "1.6（通知が届かなくなる問題を修正）";
 const STAMPS = ["👍","😊","😂","🙏","❤️","👌","🎉","😢","🍚","🏠","🚃","💤","⭕","❌","OK"];
 
 /* ===== 小道具 ===== */
@@ -584,7 +584,7 @@ async function enablePush(){
     let sub = await reg.pushManager.getSubscription();
     if (sub && !sameKey(sub.options && sub.options.applicationServerKey, vapid)){ await sub.unsubscribe(); sub = null; }
     if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly:true, applicationServerKey:vapid });
-    await idbSet("push", { key:fam.key, room:fam.push, dev:devPk().slice(0,16), url:pushBase(), vapid });
+    await idbSet("push", { key:fam.key, room:fam.push, dev:devPk().slice(0,16), url:pushBase(), vapid, endpoint:sub.endpoint });
     await api("/subscribe", { room:fam.push, dev:devPk().slice(0,16), sub:sub.toJSON() });
     store.set("ot.push", sub.endpoint);
     toast("通知をオンにしました。アプリを閉じていても届きます");
@@ -597,25 +597,49 @@ async function disablePush(){
   try {
     const reg = swReg || (navigator.serviceWorker && await navigator.serviceWorker.getRegistration());
     const sub = reg && await reg.pushManager.getSubscription();
-    if (sub){ api("/unsubscribe", { room:fam.push, endpoint:sub.endpoint }).catch(()=>{}); await sub.unsubscribe(); }
+    if (sub){ api("/unsubscribe", { room:fam.push, dev:devPk().slice(0,16), endpoint:sub.endpoint }).catch(()=>{}); await sub.unsubscribe(); }
   } catch {}
   await idbDel("push").catch(()=>{});
   store.del("ot.push");
   drawPushState();
 }
-// 起動時：宛先が自動で変わっていたら登録し直す
-async function refreshPush(){
-  if (!pushOn() || !pushSupported() || Notification.permission !== "granted") return;
+// 起動時と裏から戻ったとき：通知の登録を確かめて、必要なら直す
+// - 宛先が消えていた／VAPID鍵が中継と違う → 作り直す
+// - 宛先が同じでも中継には毎回知らせる（中継側で消えていても自動で戻る。
+//   中継は変わっていなければKVに書き込まないので、無料枠は減らない）
+let refreshing = null, refreshedAt = 0;
+function refreshPush(){
+  if (refreshing) return refreshing;
+  if (Date.now() - refreshedAt < 60000) return Promise.resolve(); // 1分に1回まで
+  refreshing = doRefreshPush().finally(() => { refreshing = null; refreshedAt = Date.now(); });
+  return refreshing;
+}
+async function doRefreshPush(){
+  if (!pushOn() || !pushSupported() || !fam) return;
+  if (Notification.permission !== "granted"){ pushLost("端末の設定で通知がオフになっています"); return; }
   try {
     const reg = swReg || await registerSW(); if (!reg) return;
     await navigator.serviceWorker.ready;
-    const sub = await reg.pushManager.getSubscription();
-    if (!sub){ store.del("ot.push"); return; }
-    if (sub.endpoint !== store.get("ot.push", "")){
-      await api("/subscribe", { room:fam.push, dev:devPk().slice(0,16), sub:sub.toJSON() });
-      store.set("ot.push", sub.endpoint);
+    const { key } = await api("/vapid");
+    const vapid = unb64url(key);
+    let sub = await reg.pushManager.getSubscription();
+    if (sub && !sameKey(sub.options && sub.options.applicationServerKey, vapid)){ await sub.unsubscribe().catch(()=>{}); sub = null; }
+    if (!sub){
+      try { sub = await reg.pushManager.subscribe({ userVisibleOnly:true, applicationServerKey:vapid }); }
+      catch { pushLost("通知の登録が切れました"); return; } // 操作なしでは作り直せない端末（iPhoneなど）
     }
+    const dev = devPk().slice(0,16);
+    await idbSet("push", { key:fam.key, room:fam.push, dev, url:pushBase(), vapid, endpoint:sub.endpoint });
+    await api("/subscribe", { room:fam.push, dev, sub:sub.toJSON() });
+    store.set("ot.push", sub.endpoint);
   } catch {}
+}
+// 登録が切れて自動では直せないとき：オフ扱いにして、押し直してもらう
+function pushLost(why){
+  store.del("ot.push");
+  idbDel("push").catch(()=>{});
+  drawPushState();
+  toast(why + "。右上の設定から「通知をオンにする」を押してください");
 }
 // 自分が送ったあと、ほかの家族に「新着」を知らせてもらう。中身は合言葉で暗号化して渡す。
 async function pushNotify(p){
@@ -669,7 +693,7 @@ function notifyNew(m){
   } catch {}
 }
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden){ unread = 0; document.title = "おうちトーク"; stickBottom = true; toBottomSoon(); clearShownNotifications(); if (pool){ subscribe(); scheduleRead(); } }
+  if (!document.hidden){ unread = 0; document.title = "おうちトーク"; stickBottom = true; toBottomSoon(); clearShownNotifications(); if (pool){ subscribe(); scheduleRead(); refreshPush(); } }
 });
 
 /* ===== 画面の操作 ===== */

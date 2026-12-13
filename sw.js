@@ -1,6 +1,13 @@
-/* おうちトーク Service Worker
+/* おうちトーク Service Worker v1.6
  * アプリを閉じていても届く通知（Web Push）を受け取って表示する。
  * 通知の中身は家族の合言葉で暗号化されているので、端末に保存した鍵で開く。
+ *
+ * 1.6 の変更点
+ *   - 「アプリを見ている最中か」の判定を visibilityState から focused に変更。
+ *     iPhoneなどで、閉じたはずのアプリが「表示中」と報告され、
+ *     届いた通知をすぐ消してしまうことがあったため。
+ *   - どこで失敗しても、通知だけは必ず出す（出さないと iPhone は登録を取り消す）。
+ *   - 宛先が自動で更新されたとき、新しい宛先を端末内にも保存し、古い宛先を中継から外す。
  */
 const APP = "ouchi-talk-v1";
 
@@ -10,8 +17,8 @@ self.addEventListener("activate", e => e.waitUntil(self.clients.claim()));
 /* ---- 端末内の保存場所（ページと共有） ---- */
 function idb() {
   return new Promise((res, rej) => {
-    const r = indexedDB.open("ouchi-talk", 1);
-    r.onupgradeneeded = () => r.result.createObjectStore("kv");
+    const r = indexedDB.open("ouchi-talk");
+    r.onupgradeneeded = () => { if (!r.result.objectStoreNames.contains("kv")) r.result.createObjectStore("kv"); };
     r.onsuccess = () => res(r.result);
     r.onerror = () => rej(r.error);
   });
@@ -21,6 +28,14 @@ async function idbGet(k) {
   return new Promise((res, rej) => {
     const q = db.transaction("kv").objectStore("kv").get(k);
     q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error);
+  });
+}
+async function idbSet(k, v) {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const t = db.transaction("kv", "readwrite");
+    t.objectStore("kv").put(v, k);
+    t.oncomplete = () => res(); t.onerror = () => rej(t.error);
   });
 }
 
@@ -49,21 +64,33 @@ async function onPush(e) {
     }
   } catch { /* 開けなくても「新着あり」だけは知らせる */ }
 
-  // アプリを見ている最中なら、音を鳴らさずすぐ消す（iPhoneは通知の表示が必須のため）
-  const wins = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-  const watching = wins.some(c => c.visibilityState === "visible");
+  // アプリを本当に見ている最中か（focused が確実。visibilityState は iPhone で誤ることがある）
+  let watching = false;
+  try {
+    const wins = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    watching = wins.some(c => c.focused === true);
+  } catch {}
 
-  await self.registration.showNotification(title, {
-    body,
-    tag: "ouchi-talk",
-    renotify: !watching,
-    silent: watching,
-    icon: "icon-192.png",
-    data: { url: self.registration.scope }
-  });
+  try {
+    await self.registration.showNotification(title, {
+      body,
+      tag: "ouchi-talk",
+      renotify: !watching,
+      silent: watching,
+      icon: "icon-192.png",
+      badge: "icon-192.png",
+      data: { url: self.registration.scope }
+    });
+  } catch {
+    // オプションが原因で失敗したときの最後の手段
+    await self.registration.showNotification(title, { body });
+  }
+
   if (watching) {
-    const ns = await self.registration.getNotifications({ tag: "ouchi-talk" });
-    ns.forEach(n => n.close());
+    try {
+      const ns = await self.registration.getNotifications({ tag: "ouchi-talk" });
+      ns.forEach(n => n.close());
+    } catch {}
   }
   try { if (!watching && self.navigator.setAppBadge) await self.navigator.setAppBadge(); } catch {}
 }
@@ -81,12 +108,14 @@ self.addEventListener("notificationclick", e => {
   })());
 });
 
-/* ---- 通知の宛先が自動で更新されたとき ---- */
+/* ---- 通知の宛先が自動で更新されたとき ----
+ * Chrome や iPhone ではこの合図がほとんど来ないので、
+ * 本命はアプリ起動時の確認（index.html の ensurePush）。これは補助。 */
 self.addEventListener("pushsubscriptionchange", e => {
   e.waitUntil((async () => {
     const conf = await idbGet("push");
-    if (!conf || !conf.url || !conf.vapid) return;
-    const sub = await self.registration.pushManager.subscribe({
+    if (!conf || !conf.url || !conf.vapid || !conf.room || !conf.dev) return;
+    const sub = e.newSubscription || await self.registration.pushManager.subscribe({
       userVisibleOnly: true,
       applicationServerKey: conf.vapid
     });
@@ -95,5 +124,14 @@ self.addEventListener("pushsubscriptionchange", e => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ room: conf.room, dev: conf.dev, sub: sub.toJSON() })
     });
+    const old = e.oldSubscription && e.oldSubscription.endpoint;
+    if (old && old !== sub.endpoint) {
+      fetch(conf.url + "/unsubscribe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ room: conf.room, endpoint: old })
+      }).catch(() => {});
+    }
+    await idbSet("push", { ...conf, endpoint: sub.endpoint });
   })());
 });
