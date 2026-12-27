@@ -227,7 +227,7 @@ const COLORS = ["#e0584b","#e8963a","#2f9a63","#2b8ac6","#6a5acd","#c4508f","#5b
 // 閉じていても届く通知の中継先（Cloudflare Workerの URL）。空のままなら、開いている間だけの通知になります。
 // 例）const PUSH_URL = "https://ouchi-push.yourname.workers.dev";
 const PUSH_URL = "https://ouchi-push.westrivergenta.workers.dev";
-const APP_VERSION = "1.6（通知が届かなくなる問題を修正）";
+const APP_VERSION = "1.7（圏外でも開ける・未送信を自動で再送）";
 const STAMPS = ["👍","😊","😂","🙏","❤️","👌","🎉","😢","🍚","🏠","🚃","💤","⭕","❌","OK"];
 
 /* ===== 小道具 ===== */
@@ -505,7 +505,7 @@ async function send(type, body){
   insert(m); render.force = true; render(); saveMsgs();
   await deliver(m);
 }
-async function deliver(m){
+async function deliver(m, quiet = false){
   try {
     const { ok, ev } = await publish(m.payload);
     seen.add(ev.id);
@@ -513,7 +513,15 @@ async function deliver(m){
     if (ok > 0){ pushNotify(m.payload); delete m.payload; }
   } catch { m.ok = 0; }
   saveMsgs(); render();
-  if (m.ok === 0) toast("送れませんでした。Wi-Fiを確認して「再送」をタップしてください");
+  if (m.ok === 0 && !quiet) toast("送れませんでした。つながったら自動で送ります");
+}
+// 送れなかったメッセージを、つながっているときに自動で送り直す
+// （中継サーバーに断られ続けるものを送り続けないよう、1件につき10回まで。タップでの再送はいつでもできる）
+function resendUnsent(){
+  if (!pool || !fam || navigator.onLine === false || connectedCount() === 0) return;
+  msgs.filter(m => m.mine && m.ok === 0 && m.payload && (m.tries || 0) < 10).forEach(m => {
+    m.tries = (m.tries || 0) + 1; m.ok = null; deliver(m, true);
+  });
 }
 function resend(m){ if (!m.payload) return; m.ok = null; render(); deliver(m); }
 
@@ -786,7 +794,9 @@ async function start(){
   msgs.filter(m => m.mine && m.ok !== 1 && m.payload).forEach(m => deliver(m));
   const tick = () => { const n = connectedCount(); status(n == null ? 1 : n, RELAYS.length); };
   setTimeout(tick, 800); setInterval(tick, 3000);
-  window.addEventListener("online", () => { subscribe(); toast("つながりました"); });
+  window.addEventListener("online", () => { subscribe(); toast("つながりました"); setTimeout(resendUnsent, 3000); });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) setTimeout(resendUnsent, 3000); });
+  setInterval(resendUnsent, 15000);
   window.addEventListener("offline", () => status(0, RELAYS.length));
 }
 
